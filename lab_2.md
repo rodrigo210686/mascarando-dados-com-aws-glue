@@ -1,5 +1,3 @@
-#LAB 2
-
 ## Parte 2: Mascaramento com AWS Glue (PII Detection)
 
 ### 2.1 Criar IAM Role para o Glue
@@ -27,12 +25,33 @@ aws iam attach-role-policy \
   --policy-arn arn:aws:iam::aws:policy/AmazonS3FullAccess
 ```
 
+### 2.2 Preparar o RDS Dev
 
-## Parte B: AWS Glue — Source JDBC direto do PostgreSQL
+```bash
+# Obter endpoint do RDS Dev (criado pelo CloudFormation)
+RDS_DEV_HOST=$(aws cloudformation describe-stacks --stack-name masking-lab \
+  --query "Stacks[0].Outputs[?OutputKey=='RDSDevEndpoint'].OutputValue" \
+  --output text --region us-east-1)
+
+echo "RDS Dev Endpoint: $RDS_DEV_HOST"
+
+# Conectar e criar database + schema (tabela será criada automaticamente pelo Glue)
+psql -h $RDS_DEV_HOST -U admin_lab -d postgres
+```
+
+```sql
+CREATE DATABASE masking_lab;
+\c masking_lab
+
+CREATE SCHEMA lab_masking;
+-- NÃO precisa criar tabela! O Glue job faz DROP+CREATE automaticamente via preactions.
+```
+
+## Parte 3: AWS Glue — Source JDBC direto do PostgreSQL
 
 Diferente da Parte 1 (onde o Glue lia do S3), aqui o Glue conecta diretamente no RDS PostgreSQL, detecta PII e grava mascarado no S3 **e/ou** num segundo RDS.
 
-### B.1 Criar Glue Connection (JDBC para o RDS Source)
+### 3.1 Criar Glue Connection PRD (JDBC para o RDS Source)
 
 ```bash
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
@@ -79,10 +98,9 @@ aws glue create-connection \
   --region us-east-1
 ```
 
+### 3.2 Criar Glue Connection DEV (JDBC para o RDS Source)
 
-### Connection DEV
-
-```
+```bash
 RDS_DEV_HOST=$(aws rds describe-db-instances \
   --db-instance-identifier masking-lab-postgres-dev \
   --query "DBInstances[0].Endpoint.Address" \
@@ -115,9 +133,11 @@ sed -i "s|PLACEHOLDER_SG|$SG_ID|" /tmp/glue-connection-dev.json
 aws glue create-connection \
   --connection-input file:///tmp/glue-connection-dev.json \
   --region us-east-1
-```
 
-### B.2 Criar Glue Job via Console (Visual ETL) — Passo a Passo
+````
+
+
+### 3.3 Criar Glue Job via Console (Visual ETL) — Passo a Passo
 
 1. **AWS Glue Studio** → Visual ETL → Create Job
 2. **Source:** JDBC → Connection: `masking-lab-rds-source`
@@ -228,6 +248,28 @@ glueContext.write_dynamic_frame.from_options(
 
 job.commit()
 ```
+
+### Consultar dados
+
+```bash
+RDS_DEV_HOST=$(aws cloudformation describe-stacks --stack-name masking-lab \
+  --query "Stacks[0].Outputs[?OutputKey=='RDSDevEndpoint'].OutputValue" \
+  --output text --region us-east-1)
+
+echo "RDS Dev Endpoint: $RDS_DEV_HOST"
+
+# Conectar 
+psql -h $RDS_DEV_HOST -U admin_lab -d lab_masking
+
+# Senha
+
+Lab#Masking2024!
+# query
+
+SELECT * FROM lab_masking.clientes_masked;
+
+```
+
 
 ### B.4 Agendar o Glue Job (Schedule)
 
