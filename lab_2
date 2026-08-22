@@ -79,6 +79,44 @@ aws glue create-connection \
   --region us-east-1
 ```
 
+
+### Connection DEV
+
+```
+RDS_DEV_HOST=$(aws rds describe-db-instances \
+  --db-instance-identifier masking-lab-postgres-dev \
+  --query "DBInstances[0].Endpoint.Address" \
+  --output text --region us-east-1)
+
+# Criar arquivo JSON da connection
+cat > /tmp/glue-connection-dev.json << 'EOF'
+{
+  "Name": "masking-lab-rds-dev",
+  "ConnectionType": "JDBC",
+  "ConnectionProperties": {
+    "JDBC_CONNECTION_URL": "jdbc:postgresql://PLACEHOLDER_HOST:5432/masking_lab",
+    "USERNAME": "admin_lab",
+    "PASSWORD": "Lab#Masking2024!"
+  },
+  "PhysicalConnectionRequirements": {
+    "SubnetId": "PLACEHOLDER_SUBNET",
+    "SecurityGroupIdList": ["PLACEHOLDER_SG"],
+    "AvailabilityZone": "us-east-1a"
+  }
+}
+EOF
+
+# Substituir placeholders
+sed -i "s|PLACEHOLDER_HOST|$RDS_DEV_HOST|" /tmp/glue-connection-dev.json
+sed -i "s|PLACEHOLDER_SUBNET|$SUBNET_ID|" /tmp/glue-connection-dev.json
+sed -i "s|PLACEHOLDER_SG|$SG_ID|" /tmp/glue-connection-dev.json
+
+# Criar a connection
+aws glue create-connection \
+  --connection-input file:///tmp/glue-connection-dev.json \
+  --region us-east-1
+```
+
 ### B.2 Criar Glue Job via Console (Visual ETL) — Passo a Passo
 
 1. **AWS Glue Studio** → Visual ETL → Create Job
