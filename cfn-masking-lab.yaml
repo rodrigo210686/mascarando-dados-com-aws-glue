@@ -1,0 +1,518 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  Lab de Mascaramento de Dados - RDS PostgreSQL + DMS com Data Masking para S3.
+  Cria toda a infraestrutura necessaria incluindo VPC, RDS, DMS, S3 e IAM Roles.
+  Apos o deploy, conecte no RDS para criar o database e popular os dados de exemplo.
+
+Parameters:
+  ExistsDMSVPCRole:
+    Description: A role dms-vpc-role ja existe na conta? (Y/N)
+    Type: String
+    Default: "Y"
+    AllowedValues:
+      - "Y"
+      - "N"
+
+  ExistsDMSCloudwatchRole:
+    Description: A role dms-cloudwatch-logs-role ja existe na conta? (Y/N)
+    Type: String
+    Default: "Y"
+    AllowedValues:
+      - "Y"
+      - "N"
+
+  DBMasterPassword:
+    Description: Senha do usuario admin_lab no RDS PostgreSQL (min 8 caracteres)
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    Default: "Lab#Masking2024!"
+
+Conditions:
+  CreateDMSVPCRole: !Equals
+    - !Ref ExistsDMSVPCRole
+    - "N"
+
+  CreateDMSCloudwatchRole: !Equals
+    - !Ref ExistsDMSCloudwatchRole
+    - "N"
+
+Resources:
+  # ============================================================
+  # VPC e Networking
+  # ============================================================
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-vpc"
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-igw"
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-public-1"
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-public-2"
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-rt"
+
+  Route:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  SubnetRouteTableAssociation1:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref RouteTable
+
+  SubnetRouteTableAssociation2:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref RouteTable
+
+  # ============================================================
+  # Security Groups
+  # ============================================================
+  RDSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Permite acesso PostgreSQL e comunicacao Glue workers
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: 0.0.0.0/0
+          Description: Acesso PostgreSQL (lab - aberto para testes)
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-rds-sg"
+
+  # Regra self-referencing para Glue workers se comunicarem entre si
+  RDSSecurityGroupSelfIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref RDSSecurityGroup
+      IpProtocol: tcp
+      FromPort: 0
+      ToPort: 65535
+      SourceSecurityGroupId: !Ref RDSSecurityGroup
+      Description: Self-reference - obrigatorio para Glue JDBC connections
+
+  DMSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group para DMS Replication Instance
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: -1
+          CidrIp: 10.0.0.0/16
+          Description: Acesso interno VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-dms-sg"
+
+  # ============================================================
+  # RDS PostgreSQL
+  # ============================================================
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Subnets para RDS do lab
+      SubnetIds:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-db-subnet-group"
+
+  RDSParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Family: postgres15
+      Description: Parameter group para lab - permite conexao sem SSL
+      Parameters:
+        rds.force_ssl: "0"
+
+  RDSInstance:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub "${AWS::StackName}-postgres"
+      DBInstanceClass: db.t3.micro
+      Engine: postgres
+      EngineVersion: "15.18"
+      MasterUsername: admin_lab
+      MasterUserPassword: !Ref DBMasterPassword
+      AllocatedStorage: 20
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      DBParameterGroupName: !Ref RDSParameterGroup
+      VPCSecurityGroups:
+        - !Ref RDSSecurityGroup
+      PubliclyAccessible: true
+      BackupRetentionPeriod: 0
+      DeletionProtection: false
+      StorageType: gp3
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-postgres"
+        - Key: Environment
+          Value: production
+
+  # ============================================================
+  # RDS PostgreSQL - DEV/QA (destino dos dados mascarados)
+  # ============================================================
+  RDSInstanceDev:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub "${AWS::StackName}-postgres-dev"
+      DBInstanceClass: db.t3.micro
+      Engine: postgres
+      EngineVersion: "15.18"
+      MasterUsername: admin_lab
+      MasterUserPassword: !Ref DBMasterPassword
+      AllocatedStorage: 20
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      DBParameterGroupName: !Ref RDSParameterGroup
+      VPCSecurityGroups:
+        - !Ref RDSSecurityGroup
+      PubliclyAccessible: true
+      BackupRetentionPeriod: 0
+      DeletionProtection: false
+      StorageType: gp3
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-postgres-dev"
+        - Key: Environment
+          Value: development
+
+  # ============================================================
+  # VPC Endpoint para S3 (DMS precisa acessar S3 de dentro da VPC)
+  # ============================================================
+  S3VPCEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      RouteTableIds:
+        - !Ref RouteTable
+      VpcEndpointType: Gateway
+
+  # ============================================================
+  # S3 Bucket
+  # ============================================================
+  S3Bucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    Properties:
+      BucketName: !Sub "masking-lab-data-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-bucket"
+
+  # ============================================================
+  # IAM Roles para DMS
+  # ============================================================
+  DMSVPCRole:
+    Type: AWS::IAM::Role
+    Condition: CreateDMSVPCRole
+    Properties:
+      RoleName: dms-vpc-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: dms.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonDMSVPCManagementRole
+
+  DMSCloudwatchRole:
+    Type: AWS::IAM::Role
+    Condition: CreateDMSCloudwatchRole
+    Properties:
+      RoleName: dms-cloudwatch-logs-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: dms.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonDMSCloudWatchLogsRole
+
+  DMSS3Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-dms-s3-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: dms.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: DMSS3Access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:PutObjectTagging
+                  - s3:GetObject
+                Resource: !Sub "${S3Bucket.Arn}/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt S3Bucket.Arn
+
+  # ============================================================
+  # DMS - Replication Instance, Endpoints, Task
+  # ============================================================
+  DMSReplicationSubnetGroup:
+    Type: AWS::DMS::ReplicationSubnetGroup
+    DependsOn:
+      - PublicSubnet1
+      - PublicSubnet2
+    Properties:
+      ReplicationSubnetGroupDescription: Subnets para DMS
+      ReplicationSubnetGroupIdentifier: !Sub "${AWS::StackName}-dms-subnet-group"
+      SubnetIds:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+
+  DMSReplicationInstance:
+    Type: AWS::DMS::ReplicationInstance
+    DependsOn:
+      - DMSReplicationSubnetGroup
+      - DMSSecurityGroup
+    Properties:
+      ReplicationInstanceIdentifier: !Sub "${AWS::StackName}-ri"
+      ReplicationInstanceClass: dms.t3.medium
+      AllocatedStorage: 20
+      PubliclyAccessible: false
+      ReplicationSubnetGroupIdentifier: !Ref DMSReplicationSubnetGroup
+      VpcSecurityGroupIds:
+        - !Ref DMSSecurityGroup
+
+  SourceEndpoint:
+    Type: AWS::DMS::Endpoint
+    DependsOn:
+      - DMSReplicationInstance
+      - RDSInstance
+    Properties:
+      EndpointIdentifier: !Sub "${AWS::StackName}-source-pg"
+      EndpointType: source
+      EngineName: postgres
+      ServerName: !GetAtt RDSInstance.Endpoint.Address
+      Port: 5432
+      Username: admin_lab
+      Password: !Ref DBMasterPassword
+      DatabaseName: masking_lab
+      SslMode: none
+
+  TargetEndpoint:
+    Type: AWS::DMS::Endpoint
+    DependsOn:
+      - DMSReplicationInstance
+      - S3Bucket
+      - DMSS3Role
+    Properties:
+      EndpointIdentifier: !Sub "${AWS::StackName}-target-s3"
+      EndpointType: target
+      EngineName: s3
+      S3Settings:
+        BucketName: !Ref S3Bucket
+        BucketFolder: raw
+        ServiceAccessRoleArn: !GetAtt DMSS3Role.Arn
+        DataFormat: parquet
+
+  DMSReplicationTask:
+    Type: AWS::DMS::ReplicationTask
+    DependsOn:
+      - SourceEndpoint
+      - TargetEndpoint
+      - DMSReplicationInstance
+    Properties:
+      ReplicationTaskIdentifier: !Sub "${AWS::StackName}-task"
+      MigrationType: full-load
+      ReplicationInstanceArn: !Ref DMSReplicationInstance
+      SourceEndpointArn: !Ref SourceEndpoint
+      TargetEndpointArn: !Ref TargetEndpoint
+      TableMappings: |
+        {
+          "rules": [
+            {
+              "rule-type": "selection",
+              "rule-id": "1",
+              "rule-name": "select-clientes",
+              "object-locator": {
+                "schema-name": "lab_masking",
+                "table-name": "clientes"
+              },
+              "rule-action": "include"
+            },
+            {
+              "rule-type": "transformation",
+              "rule-id": "2",
+              "rule-name": "mask-cpf-digits",
+              "rule-target": "column",
+              "object-locator": {
+                "schema-name": "lab_masking",
+                "table-name": "clientes",
+                "column-name": "cpf"
+              },
+              "rule-action": "data-masking-digits-mask",
+              "value": "#"
+            },
+            {
+              "rule-type": "transformation",
+              "rule-id": "3",
+              "rule-name": "resize-email-for-hash",
+              "rule-target": "column",
+              "object-locator": {
+                "schema-name": "lab_masking",
+                "table-name": "clientes",
+                "column-name": "email"
+              },
+              "rule-action": "change-data-type",
+              "data-type": {
+                "type": "string",
+                "length": "100"
+              }
+            },
+            {
+              "rule-type": "transformation",
+              "rule-id": "4",
+              "rule-name": "hash-email",
+              "rule-target": "column",
+              "object-locator": {
+                "schema-name": "lab_masking",
+                "table-name": "clientes",
+                "column-name": "email"
+              },
+              "rule-action": "data-masking-hash-mask"
+            },
+            {
+              "rule-type": "transformation",
+              "rule-id": "5",
+              "rule-name": "mask-cartao-digits",
+              "rule-target": "column",
+              "object-locator": {
+                "schema-name": "lab_masking",
+                "table-name": "clientes",
+                "column-name": "numero_cartao"
+              },
+              "rule-action": "data-masking-digits-mask",
+              "value": "X"
+            },
+            {
+              "rule-type": "transformation",
+              "rule-id": "6",
+              "rule-name": "randomize-telefone",
+              "rule-target": "column",
+              "object-locator": {
+                "schema-name": "lab_masking",
+                "table-name": "clientes",
+                "column-name": "telefone"
+              },
+              "rule-action": "data-masking-digits-randomize"
+            }
+          ]
+        }
+
+# ============================================================
+# Outputs
+# ============================================================
+Outputs:
+  RDSEndpoint:
+    Description: Endpoint do RDS PostgreSQL (Producao)
+    Value: !GetAtt RDSInstance.Endpoint.Address
+
+  RDSDevEndpoint:
+    Description: Endpoint do RDS PostgreSQL (Dev/QA)
+    Value: !GetAtt RDSInstanceDev.Endpoint.Address
+
+  RDSPort:
+    Description: Porta do RDS
+    Value: !GetAtt RDSInstance.Endpoint.Port
+
+  S3BucketName:
+    Description: Nome do bucket S3
+    Value: !Ref S3Bucket
+
+  DMSReplicationInstanceArn:
+    Description: ARN da Replication Instance
+    Value: !Ref DMSReplicationInstance
+
+  DMSTaskArn:
+    Description: ARN da Replication Task
+    Value: !Ref DMSReplicationTask
+
+  ConnectionCommand:
+    Description: Comando para conectar no RDS (substitua o host)
+    Value: !Sub "psql -h ${RDSInstance.Endpoint.Address} -U admin_lab -d postgres"
+
+  PostDeployInstructions:
+    Description: Passos apos o deploy
+    Value: >
+      1) Conecte no RDS Prod e execute CREATE DATABASE masking_lab; depois reconecte nele.
+      2) Crie o schema e tabela conforme o infra-start.md.
+      3) Conecte no RDS Dev e execute CREATE DATABASE masking_lab; crie schema e tabela VAZIA.
+      4) Inicie a DMS Task no console ou via CLI.
+      5) Configure Glue connections apontando para ambos os RDS.
