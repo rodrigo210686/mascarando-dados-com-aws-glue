@@ -1,5 +1,29 @@
 # Mascaramento Lab — Guia de Criação da Infraestrutura
 
+## Arquitetura do Lab
+
+```
+┌─────────────────┐       ┌──────────────┐       ┌─────────────────────┐
+│  RDS PostgreSQL │──────▶│   AWS DMS    │──────▶│    Amazon S3        │
+│  (Produção)     │       │  (Masking)   │       │    /raw/            │
+└───────┬─────────┘       └──────────────┘       └─────────────────────┘
+        │
+        │  AWS Glue (JDBC Source)
+        │  - Detecta PII
+        │  - Mascara dados
+        │
+        ├──────────────────────────────────────▶┌─────────────────────┐
+        │                                       │    Amazon S3        │
+        │                                       │    /masked/         │
+        │                                       └─────────────────────┘
+        │
+        └──────────────────────────────────────▶┌─────────────────────┐
+                                                │  RDS PostgreSQL     │
+                                                │  (Dev/QA)           │
+                                                └─────────────────────┘
+
+```
+
 ## O que a stack cria
 
 | Recurso | Tipo | Detalhes |
